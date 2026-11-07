@@ -21,6 +21,14 @@ services:
     ports:
       - "${WORKSPACE_MCP_PORT:-8488}:${WORKSPACE_MCP_PORT:-8488}"
     env_file: ./.env
+    # The image's built-in healthcheck probes ${PORT:-8000}; this deployment sets
+    # WORKSPACE_MCP_PORT instead, so probe that port explicitly.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:$${WORKSPACE_MCP_PORT:-8488}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
     volumes:
       # Persists the encrypted token store across container recreation. Without this
       # volume every restart loses the login and needs a fresh OAuth consent.

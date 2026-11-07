@@ -112,9 +112,42 @@ flow, confirmed working 2026-10-06:
    container's `app` user), then restart the production container so it picks up the
    new token from disk.
 
-**This whole dance repeats roughly every 7 days** — see "Known limitation" below.
+**Since 2026-11-06 this should only be needed rarely** (password change, revoked access,
+6 months unused) — see "7-day refresh-token expiry" below.
 
-## Known limitation: 7-day refresh-token expiry (accepted, not solved)
+**Variant used 2026-11-06 (no local Docker needed):** run the temporary container on
+`hServer-L1` itself and tunnel the callback. Port 8000 is taken on the server, so publish
+the temp container on `127.0.0.1:18000`:
+
+```
+docker run -d --name gwmcp-reauth --env-file .env \
+  -e WORKSPACE_MCP_BASE_URI=http://localhost -e WORKSPACE_MCP_PORT=8000 \
+  -e GOOGLE_OAUTH_REDIRECT_URI=http://localhost:8000/oauth2callback \
+  -v gwmcp-reauth-creds:/app/store_creds -p 127.0.0.1:18000:8000 \
+  vault.eddington.place:5443/google-workspace-mcp:latest
+```
+
+then `ssh -N -L 127.0.0.1:8000:127.0.0.1:18000 hserver-l1` from the machine with the
+browser, call `start_google_auth` against `http://localhost:8000/mcp` (not the production
+server — its redirect URI is the LAN IP, which Google rejects), approve consent, copy the
+resulting `mahodson@gmail.com.json` from `gwmcp-reauth` into the production container as
+in step 4, then `docker rm -f gwmcp-reauth && docker volume rm gwmcp-reauth-creds`. The
+client secret never leaves the server this way.
+
+## 7-day refresh-token expiry (fixed 2026-11-06 by publishing unverified)
+
+**Superseded 2026-11-06:** the consent screen is now **In production, unverified**. That
+was the missing option below: publishing does *not* require verification — Restricted
+scopes only make Google show the "Google hasn't verified this app" warning at consent and
+cap the app at 100 users lifetime, both irrelevant for a single-user tool. The 7-day
+refresh-token lifetime applies only to External apps in **Testing**. Publishing first
+required a homepage and privacy-policy URL on the Branding page
+(`https://eddington.place`, `https://eddington.place/privacy.html`, authorized domain
+`eddington.place`). The re-auth that followed (2026-11-07 01:37 UTC) is the first token
+issued in production status; if it still works after 2026-11-14, the fix is confirmed.
+Do **not** upload an app logo — that would trigger a verification requirement.
+
+Original decision record, kept for context:
 
 **Decided 2026-10-06: accept it, don't try to dodge it.** Gmail read scopes
 (`gmail.readonly`, bundled into the `send` tier) and Drive read (`drive.readonly`) are
@@ -144,8 +177,10 @@ Google's verification process, not a workaround — revisit then.
 - **APIs enabled:** Gmail, Google Drive, Google Calendar (not Docs/Sheets/Slides/Forms/
   Chat/Tasks/Contacts/AppScript/Custom Search — this fork supports those too, but they
   were never part of the scoped decision).
-- **OAuth consent screen:** External, Testing (see "Known limitation" above for why it
-  stays in Testing). Test user: the account owner's own Google account.
+- **OAuth consent screen:** External, **In production (unverified)** since 2026-11-06 —
+  see "7-day refresh-token expiry" above. Branding: homepage `https://eddington.place`,
+  privacy policy `https://eddington.place/privacy.html` (source:
+  `eddington-public/root/privacy.html`), authorized domain `eddington.place`, no logo.
 - **OAuth client:** `Eddington Google Workspace MCP`, type Web application. A LAN-IP
   redirect URI was attempted and rejected by Google (see "The actual auth flow" above);
   only the `localhost` one actually works as a live redirect target.
@@ -155,9 +190,11 @@ Google's verification process, not a workaround — revisit then.
 
 ## Still open
 
-- **Re-auth cadence**: the 7-day dance above is manual and undocumented as a recurring
-  task anywhere yet — consider adding it to `../TODO.md` if it becomes a real recurring
-  chore, or revisit Google verification if it's too much friction.
+- **Confirm the production-status token survives past 2026-11-14** (see above). If it
+  does, delete the pre-switch token backup at `~/.gwmcp-backup/` on `hServer-L1`.
+- **Always pass `user_google_email=mahodson@gmail.com`** — calls with any other address
+  (e.g. the hotmail Outlook address) fail with "No credentials found", which looks like
+  an expired token but isn't.
 - Only registered with Claude Code on `hLaptop-L2` so far, not Mark-PC or other
   machines.
 - No draft-then-send gate on `send_gmail_message` (sends immediately) — same accepted
