@@ -11,38 +11,59 @@ import io
 
 from typing import Optional, List, Dict, Any
 from tempfile import NamedTemporaryFile, SpooledTemporaryFile
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
 from pathlib import Path
 
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
-from mcp.types import ToolAnnotations
+from fastmcp.tools import ToolResult
+from mcp.types import (
+    BlobResourceContents,
+    EmbeddedResource,
+    ImageContent,
+    TextContent,
+    ToolAnnotations,
+)
 
 from auth.service_decorator import require_google_service
 from auth.oauth_config import is_stateless_mode
 from core.attachment_storage import get_attachment_storage, get_attachment_url
 from core.file_limits import (
     FileTooLargeError,
+    PagedContentCache,
     download_media_bytes,
     ensure_within_file_size_limit,
+    get_max_content_chars,
+    get_paged_content_cache_bytes,
+    get_stateless_inline_max_bytes,
+    page_content_text,
 )
+from core.gcs_attachment_storage import gcs_files_enabled
 from core.utils import (
     GOOGLE_API_WRITE_RETRIES,
     IMAGE_MIME_TYPES,
+    INLINE_IMAGE_MIME_TYPES,
+    SVG_MIME_TYPE,
     hide_local_file_args,
     hide_remote_only_args,
     local_file_access_enabled,
     encode_image_content,
+    image_content_from_bytes,
+    sniff_inline_image_mime_type,
+    svg_content,
     OfficeXmlExtractionError,
+    NotARegularFileError,
     OfficeXmlTooLargeError,
+    UserInputError,
     extract_office_xml_text,
     extract_pdf_text,
     handle_http_errors,
-    validate_file_path,
+    open_validated_file,
 )
 from core.server import server
+from core.telemetry import record_degraded_failure
 from core.config import get_transport_mode
 from gdrive.drive_helpers import (
     DRIVE_QUERY_PATTERNS,
@@ -50,6 +71,7 @@ from gdrive.drive_helpers import (
     GOOGLE_APPS_MIME_PREFIX,
     GOOGLE_DOCS_IMPORT_FORMATS,
     GOOGLE_DOCS_MIME_TYPE,
+    GOOGLE_DRAWINGS_MIME_TYPE,
     GOOGLE_SHEETS_IMPORT_FORMATS,
     GOOGLE_SHEETS_MIME_TYPE,
     GOOGLE_SLIDES_IMPORT_FORMATS,
@@ -58,6 +80,7 @@ from gdrive.drive_helpers import (
     SHORTCUT_MIME_TYPE,
     UPLOAD_CHUNK_SIZE_BYTES,
     _create_drive_folder_impl,
+    _create_drive_shortcut_impl,
     _decode_base64_upload,
     _download_file_bytes,
     _download_file_to_temp,
@@ -69,27 +92,73 @@ from gdrive.drive_helpers import (
     _splice_content,
     _stream_url_with_validation,
     _use_resumable_upload,
+    base64_block_for_file,
     build_drive_list_params,
     check_public_link_permission,
+    flag_incomplete_search,
     list_all_permissions,
     derive_shared_state,
+    drawing_export_target,
+    escape_drive_query_value,
     format_permission_info,
     get_drive_image_url,
     has_explicit_trashed_clause,
     initiate_resumable_upload_session,
     native_replace_format_map,
+    normalize_drive_query_v2_compat,
     reject_sources_with_upload_url,
     resolve_drive_item,
     resolve_file_type_mime,
     resolve_folder_id,
     resumable_upload_result,
+    upload_url_hint,
     upload_url_not_offered_error,
     validate_expiration_time,
     validate_share_role,
     validate_share_type,
+    validate_shortcut_request,
 )
 
 logger = logging.getLogger(__name__)
+
+_paged_content_cache = PagedContentCache(ttl_seconds=600)
+
+
+def _stateless_too_large_message(
+    file_name: str, file_id: str, size_bytes: int, mime_type: str, limit: int
+) -> str:
+    """Explain why a stateless-mode download was not returned inline."""
+    return "\n".join(
+        [
+            f"File: {file_name}",
+            f"File ID: {file_id}",
+            f"Size: {size_bytes / 1024:.1f} KB ({size_bytes} bytes)",
+            f"MIME Type: {mime_type}",
+            "",
+            "Not returned: stateless mode has no file storage, and this file "
+            f"exceeds the inline limit of {limit} bytes "
+            "(WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, or "
+            "WORKSPACE_MCP_MAX_FILE_BYTES if lower). Use "
+            "get_drive_file_content for its text, or raise the limit.",
+        ]
+    )
+
+
+def _stateless_inline_disabled_message(
+    file_name: str, file_id: str, mime_type: str
+) -> str:
+    """Explain that stateless-mode downloads are not returned inline at all."""
+    return "\n".join(
+        [
+            f"File: {file_name}",
+            f"File ID: {file_id}",
+            f"MIME Type: {mime_type}",
+            "",
+            "Not returned: stateless mode has no file storage, and inline "
+            "returns are disabled (WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES=0). "
+            "Use get_drive_file_content for its text, or raise the limit.",
+        ]
+    )
 
 
 @server.tool(
@@ -133,7 +202,8 @@ async def search_drive_files(
         include_items_from_all_drives (bool): Whether shared drive items should be included in results. Defaults to True. This is effective when not specifying a `drive_id`.
         corpora (Optional[str]): Bodies of items to query (e.g., 'user', 'domain', 'drive', 'allDrives').
                                  If 'drive_id' is specified and 'corpora' is None, it defaults to 'drive'.
-                                 Otherwise, Drive API default behavior applies. Prefer 'user' or 'drive' over 'allDrives' for efficiency.
+                                 Otherwise it defaults to 'allDrives' when `include_items_from_all_drives` is True.
+                                 Pass 'user' to search only My Drive and files shared with the user.
         file_type (Optional[str]): Restrict results to a specific file type. Accepts a friendly
                                    name ('folder', 'document'/'doc', 'spreadsheet'/'sheet',
                                    'presentation'/'slides', 'form', 'drawing', 'pdf', 'shortcut',
@@ -163,13 +233,15 @@ async def search_drive_files(
     is_structured_query = any(pattern.search(query) for pattern in DRIVE_QUERY_PATTERNS)
 
     if is_structured_query:
-        final_query = query
-        logger.debug(
-            f"[search_drive_files] Using structured query as-is: '{final_query}'"
-        )
+        final_query = normalize_drive_query_v2_compat(query)
+        if final_query != query:
+            logger.info(
+                "[search_drive_files] Normalized v2 query field names to v3 equivalents"
+            )
+        logger.debug(f"[search_drive_files] Using structured query: '{final_query}'")
     else:
         # For free text queries, wrap in fullText contains
-        escaped_query = query.replace("'", "\\'")
+        escaped_query = escape_drive_query_value(query)
         final_query = f"fullText contains '{escaped_query}'"
         logger.debug(
             f"[search_drive_files] Reformatting free text query '{query}' to '{final_query}'"
@@ -203,10 +275,10 @@ async def search_drive_files(
 
     results = await asyncio.to_thread(service.files().list(**list_params).execute)
     files = results.get("files", [])
-    if not files:
-        return f"No files found for '{query}'."
-
     next_token = results.get("nextPageToken")
+    if not files and not next_token:
+        return flag_incomplete_search(f"No files found for '{query}'.", results)
+
     header = f"Found {len(files)} files for {user_google_email} matching '{query}':"
     formatted_files_text_parts = [header]
     for item in files:
@@ -255,83 +327,38 @@ async def search_drive_files(
             )
     if next_token:
         formatted_files_text_parts.append(f"nextPageToken: {next_token}")
-    text_output = "\n".join(formatted_files_text_parts)
-    return text_output
+    return flag_incomplete_search("\n".join(formatted_files_text_parts), results)
 
 
-@server.tool(
-    title="Get Drive File Content",
-    annotations=ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
-    ),
-)
-@handle_http_errors("get_drive_file_content", is_read_only=True, service_type="drive")
-@require_google_service("drive", "drive_read")
-async def get_drive_file_content(
+async def _read_drive_file_body(
     service,
-    user_google_email: str,
     file_id: str,
-) -> str:
-    """
-    Retrieves the content of a specific Google Drive file by ID, supporting files in shared drives.
-
-    • Native Google Docs, Sheets, Slides → exported as text / CSV.
-    • Office files (.docx, .xlsx, .pptx) → unzipped & parsed with std-lib to
-      extract readable text.
-    • PDFs → text extracted with pypdf when possible; scanned/image-only PDFs
-      fall back to a download hint.
-    • Images → returned as base64 with MIME metadata for multimodal clients.
-    • Any other file → downloaded; tries UTF-8 decode, else notes binary.
-
-    Args:
-        user_google_email: The user’s Google email address.
-        file_id: Drive file ID.
-
-    Returns:
-        str: The file content as plain text with metadata header.
-    """
-    logger.info(f"[get_drive_file_content] Invoked. File ID: '{file_id}'")
-
-    resolved_file_id, file_metadata = await resolve_drive_item(
-        service,
-        file_id,
-        extra_fields="name, webViewLink, size",
-    )
-    file_id = resolved_file_id
+    file_metadata: Dict[str, Any],
+    export_mime_type: Optional[str],
+    max_chars: Optional[int],
+) -> tuple[str, List[ImageContent], bool]:
+    """Download and extract a Drive file; return its text, attached images, and
+    whether the text is pageable. Raises FileTooLargeError over a size limit."""
     mime_type = file_metadata.get("mimeType", "")
     file_name = file_metadata.get("name", "Unknown File")
     web_view_link = file_metadata.get("webViewLink", "#")
-    export_mime_type = {
-        "application/vnd.google-apps.document": "text/plain",
-        "application/vnd.google-apps.spreadsheet": "text/csv",
-        "application/vnd.google-apps.presentation": "text/plain",
-    }.get(mime_type)
 
     # Declared Drive size is only meaningful for binary downloads (not exports).
     if not export_mime_type:
-        try:
-            ensure_within_file_size_limit(
-                file_metadata.get("size"),
-                file_name=file_name,
-                file_id=file_id,
-                web_view_link=web_view_link,
-            )
-        except FileTooLargeError as e:
-            return str(e)
-
-    request_obj = _media_request(service, file_id, export_mime_type)
-    try:
-        file_content_bytes = await download_media_bytes(
-            request_obj,
+        ensure_within_file_size_limit(
+            file_metadata.get("size"),
             file_name=file_name,
             file_id=file_id,
             web_view_link=web_view_link,
         )
-    except FileTooLargeError as e:
-        return str(e)
+
+    request_obj = _media_request(service, file_id, export_mime_type)
+    file_content_bytes = await download_media_bytes(
+        request_obj,
+        file_name=file_name,
+        file_id=file_id,
+        web_view_link=web_view_link,
+    )
 
     # Attempt Office XML extraction only for actual Office XML files
     office_mime_types = {
@@ -340,6 +367,8 @@ async def get_drive_file_content(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }
 
+    images: List[ImageContent] = []
+    paged = True
     if mime_type in office_mime_types:
         # Offload Office XML extraction to a thread to avoid blocking the event loop
         try:
@@ -376,8 +405,36 @@ async def get_drive_file_content(
                 f"- the file may be scanned/image-only. "
                 f"Use get_drive_file_download_url to get a direct download link instead.]"
             )
+    elif mime_type in INLINE_IMAGE_MIME_TYPES and (
+        inline_mime_type := sniff_inline_image_mime_type(file_content_bytes)
+    ):
+        images.append(image_content_from_bytes(file_content_bytes, inline_mime_type))
+        body_text = (
+            f"[Image attached as image content - {len(file_content_bytes)} bytes]"
+        )
+        paged = False
+    elif mime_type == SVG_MIME_TYPE:
+        svg = svg_content(file_content_bytes)
+        if svg is not None:
+            body_text = svg.markup
+            images.extend(svg.images)
+        else:
+            body_text = (
+                f"[SVG is not UTF-8 text (it may be a compressed .svgz) - "
+                f"{len(file_content_bytes)} bytes. "
+                f"Use get_drive_file_download_url to get the file instead.]"
+            )
     elif mime_type in IMAGE_MIME_TYPES:
         body_text = encode_image_content(file_content_bytes, mime_type)
+        paged = False
+        if max_chars is not None and len(body_text) > max_chars:
+            body_text = (
+                f"[Image is {len(file_content_bytes):,} bytes, {len(body_text):,} "
+                f"characters as base64, over the default page size of "
+                f"{max_chars:,} (set by WORKSPACE_MCP_MAX_CONTENT_CHARS). Pass "
+                f"full_content=True to get it anyway, or use "
+                f"get_drive_file_download_url to get the file instead.]"
+            )
     else:
         # For non-Office files (including Google native files), try UTF-8 decode directly
         try:
@@ -388,11 +445,141 @@ async def get_drive_file_content(
                 f"{len(file_content_bytes)} bytes]"
             )
 
+    return body_text, images, paged
+
+
+@server.tool(
+    title="Get Drive File Content",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+@handle_http_errors("get_drive_file_content", is_read_only=True, service_type="drive")
+@require_google_service("drive", "drive_read")
+async def get_drive_file_content(
+    service,
+    user_google_email: str,
+    file_id: str,
+    offset: int = 0,
+    full_content: bool = False,
+) -> str:
+    """
+    Retrieves the content of a specific Google Drive file by ID, supporting files in shared drives.
+
+    • Native Google Docs, Sheets, Slides → exported as text / CSV.
+    • Office files (.docx, .xlsx, .pptx) → unzipped & parsed with std-lib to
+      extract readable text.
+    • PDFs → text extracted with pypdf when possible; scanned/image-only PDFs
+      fall back to a download hint.
+    • Images (PNG, JPEG, GIF, WebP) → returned as MCP image content after the
+      metadata header. SVG → returned as its markup; raster images it embeds
+      as base64 are attached as image content, numbered to match their place
+      in the markup. BMP and TIFF → base64 text, or a download hint when over
+      the default page size.
+    • Any other file → downloaded; tries UTF-8 decode, else notes binary.
+
+    Args:
+        user_google_email: The user’s Google email address.
+        file_id: Drive file ID.
+        offset: Character offset to read on from after a truncated result.
+        full_content: Return all content from offset onward in one call
+            instead of a page of the default size.
+
+    Returns:
+        str: The file content as plain text with a metadata header that carries
+        the file's version, so a reader paging by offset can tell when it
+        changed and restart from offset=0. For images, a ToolResult with that
+        text followed by the image as image content.
+    """
+    logger.info(f"[get_drive_file_content] Invoked. File ID: '{file_id}'")
+    if offset < 0:
+        raise UserInputError(f"offset must be >= 0, got {offset}.")
+
+    resolved_file_id, file_metadata = await resolve_drive_item(
+        service,
+        file_id,
+        extra_fields="name, webViewLink, size, version, capabilities(canDownload)",
+    )
+    file_id = resolved_file_id
+    mime_type = file_metadata.get("mimeType", "")
+    file_name = file_metadata.get("name", "Unknown File")
+    web_view_link = file_metadata.get("webViewLink", "#")
+    export_mime_type = {
+        "application/vnd.google-apps.document": "text/plain",
+        "application/vnd.google-apps.spreadsheet": "text/csv",
+        "application/vnd.google-apps.presentation": "text/plain",
+    }.get(mime_type)
+
+    max_chars = None if full_content else get_max_content_chars()
+    version = file_metadata.get("version")
+    # Policy and DLP download restrictions can change without a new version.
+    can_download = (file_metadata.get("capabilities") or {}).get("canDownload")
+    cache_bytes = get_paged_content_cache_bytes()
+    cache_key = (
+        (user_google_email.lower(), file_id, version, export_mime_type)
+        if cache_bytes
+        and user_google_email
+        and version is not None
+        and can_download is True
+        and not is_stateless_mode()
+        else None
+    )
+    cached = _paged_content_cache.get(cache_key) if cache_key and offset else None
+    if cached is not None:
+        logger.debug(
+            "[get_drive_file_content] Reading on from kept text of %s", file_id
+        )
+        body_text, images, paged = cached, [], True
+    else:
+        try:
+            body_text, images, paged = await _read_drive_file_body(
+                service, file_id, file_metadata, export_mime_type, max_chars
+            )
+        except FileTooLargeError as e:
+            return str(e)
+        truncated = max_chars is not None and len(body_text) > max_chars
+        if paged and (truncated or offset) and version is not None:
+            current = await asyncio.to_thread(
+                service.files()
+                .get(fileId=file_id, fields="version", supportsAllDrives=True)
+                .execute
+            )
+            if current.get("version") != version:
+                return (
+                    f'File "{file_name}" (ID: {file_id}) changed while it was '
+                    f"being read. Call again with offset=0 to read the current "
+                    f"version from the start."
+                )
+        if cache_key and paged and truncated:
+            _paged_content_cache.put(cache_key, body_text, max_bytes=cache_bytes)
+
+    if paged:
+        body_text = page_content_text(
+            body_text,
+            offset=offset,
+            max_chars=max_chars,
+            alternative=", or pass full_content=True for the whole file",
+        )
+        if offset:
+            images = []
+
     # Assemble response
+    version_text = f", Version: {version}" if version is not None else ""
     header = (
-        f'File: "{file_name}" (ID: {file_id}, Type: {mime_type})\n'
+        f'File: "{file_name}" (ID: {file_id}, Type: {mime_type}{version_text})\n'
         f"Link: {web_view_link}\n\n--- CONTENT ---\n"
     )
+    if images:
+        # structured_content mirrors the plain-string result so clients that
+        # validate against the tool's output schema still get a string.
+        text = header + body_text
+        return ToolResult(
+            content=[TextContent(type="text", text=text), *images],
+            structured_content={"result": text},
+        )
     return header + body_text
 
 
@@ -414,17 +601,22 @@ async def get_drive_file_download_url(
     user_google_email: str,
     file_id: str,
     export_format: Optional[str] = None,
+    return_base64: bool = False,
 ) -> str:
     """
     Downloads a Google Drive file and saves it to local disk.
 
     In stdio mode, returns the local file path for direct access.
     In HTTP mode, returns a temporary download URL (valid for 1 hour).
+    In stateless mode (no file storage), returns the file itself as an embedded
+    resource, up to WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES (default 10 MiB,
+    and never more than WORKSPACE_MCP_MAX_FILE_BYTES when that is set).
 
-    For Google native files (Docs, Sheets, Slides), exports to a useful format:
+    For Google native files (Docs, Sheets, Slides, Drawings), exports to a useful format:
     - Google Docs -> PDF (default) or DOCX if export_format='docx'
     - Google Sheets -> XLSX (default), PDF if export_format='pdf', or CSV if export_format='csv'
     - Google Slides -> PDF (default) or PPTX if export_format='pptx'
+    - Google Drawings -> PNG (default), or PDF, JPG or SVG if export_format='pdf', 'jpg' or 'svg'
 
     For other files, downloads the original file format.
 
@@ -432,22 +624,30 @@ async def get_drive_file_download_url(
         user_google_email: The user's Google email address. Required.
         file_id: The Google Drive file ID to download.
         export_format: Optional export format for Google native files.
-                      Options: 'pdf', 'docx', 'xlsx', 'csv', 'pptx'.
-                      If not specified, uses sensible defaults (PDF for Docs/Slides, XLSX for Sheets).
+                      Options: 'pdf', 'docx', 'xlsx', 'csv', 'pptx', 'png', 'jpg', 'svg'.
+                      If not specified, uses sensible defaults (PDF for Docs/Slides, XLSX for Sheets,
+                      PNG for Drawings).
                       For Sheets: supports 'csv', 'pdf', or 'xlsx' (default).
+        return_base64: Also return the file as standard base64, up to
+            WORKSPACE_MCP_STATELESS_INLINE_MAX_BYTES, for clients that cannot reach
+            the path or URL. Ignored in stateless mode without file storage, which
+            already embeds the file.
 
     Returns:
-        str: File metadata with either a local file path or download URL.
+        str: File metadata with either a local file path or download URL. In
+        stateless mode the same text comes back as a ToolResult that also
+        embeds the file; the annotation stays str so the advertised output
+        schema is unchanged.
     """
     logger.info(
-        f"[get_drive_file_download_url] Invoked. File ID: '{file_id}', Export format: {export_format}"
+        f"[get_drive_file_download_url] Invoked. File ID: '{file_id}', Export format: {export_format}, return_base64: {return_base64}"
     )
 
     # Resolve shortcuts and get file metadata
     resolved_file_id, file_metadata = await resolve_drive_item(
         service,
         file_id,
-        extra_fields="name, webViewLink, mimeType",
+        extra_fields="name, webViewLink, mimeType, size",
     )
     file_id = resolved_file_id
     mime_type = file_metadata.get("mimeType", "")
@@ -507,33 +707,93 @@ async def get_drive_file_download_url(
             if not output_filename.endswith(".pdf"):
                 output_filename = f"{Path(output_filename).stem}.pdf"
 
-    # Stream the download straight to disk. The payload is never held in memory
-    # as a whole, so file size no longer bounds how much RAM this tool needs.
+    elif mime_type == GOOGLE_DRAWINGS_MIME_TYPE:
+        # Google Drawings
+        extension, export_mime_type = drawing_export_target(export_format)
+        output_mime_type = export_mime_type
+        if not output_filename.endswith(f".{extension}"):
+            output_filename = f"{output_filename}.{extension}"
+
+    # Stateless mode has no attachment storage to hand out a URL from, so the
+    # file itself goes back as an embedded resource, up to inline_max_bytes.
+    # GCS staging supplies that storage, so the file goes there instead.
+    inline_max_bytes = (
+        get_stateless_inline_max_bytes()
+        if is_stateless_mode() and not gcs_files_enabled()
+        else None
+    )
+    if inline_max_bytes == 0:
+        return _stateless_inline_disabled_message(file_name, file_id, output_mime_type)
+    # Drive's declared size is the download size only for binary files; an
+    # export's size is unknown until it has been downloaded.
+    declared_size = int(file_metadata.get("size") or 0)
+    if (
+        inline_max_bytes is not None
+        and not export_mime_type
+        and declared_size > inline_max_bytes
+    ):
+        return _stateless_too_large_message(
+            file_name, file_id, declared_size, output_mime_type, inline_max_bytes
+        )
+
+    # Stream the download straight to disk. Outside the capped inline returns
+    # (stateless, return_base64), the payload is never held in memory as a whole.
     tmp_path = await _download_file_to_temp(service, file_id, export_mime_type)
     size_bytes = tmp_path.stat().st_size
     size_kb = size_bytes / 1024 if size_bytes else 0
 
-    # Check if we're in stateless mode (can't save files)
-    if is_stateless_mode():
+    if inline_max_bytes is not None:
         try:
-            with tmp_path.open("rb") as preview_fh:
-                preview_bytes = preview_fh.read(100)
+            if size_bytes > inline_max_bytes:
+                return _stateless_too_large_message(
+                    file_name, file_id, size_bytes, output_mime_type, inline_max_bytes
+                )
+            with tmp_path.open("rb") as fh:
+                payload = fh.read()
         finally:
             tmp_path.unlink(missing_ok=True)
-        result_lines = [
-            "File downloaded successfully!",
-            f"File: {file_name}",
-            f"File ID: {file_id}",
-            f"Size: {size_kb:.1f} KB ({size_bytes} bytes)",
-            f"MIME Type: {output_mime_type}",
-            "\n⚠️ Stateless mode: File storage disabled.",
-            "\nBase64-encoded content (first 100 characters shown):",
-            f"{base64.b64encode(preview_bytes).decode('utf-8')}...",
-        ]
-        logger.info(
-            f"[get_drive_file_download_url] Successfully downloaded {size_kb:.1f} KB file (stateless mode)"
+        summary = "\n".join(
+            [
+                "File downloaded successfully!",
+                f"File: {file_name}",
+                f"File ID: {file_id}",
+                f"Size: {size_kb:.1f} KB ({size_bytes} bytes)",
+                f"MIME Type: {output_mime_type}",
+                "\nStateless mode: the file is attached to this result as an "
+                f"embedded resource ({output_filename}).",
+            ]
         )
-        return "\n".join(result_lines)
+        if export_mime_type:
+            summary += (
+                f"\n\nNote: Google native file exported to {output_mime_type} format."
+            )
+        logger.info(
+            f"[get_drive_file_download_url] Returned {size_kb:.1f} KB inline (stateless mode)"
+        )
+        return ToolResult(
+            content=[
+                TextContent(type="text", text=summary),
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri=f"gdrive://{file_id}/{quote(output_filename)}",
+                        mimeType=output_mime_type or "application/octet-stream",
+                        blob=base64.b64encode(payload).decode("ascii"),
+                    ),
+                ),
+            ],
+            structured_content={"result": summary},
+        )
+
+    base64_lines: list[str] = []
+    if return_base64:
+        try:
+            base64_lines = await asyncio.to_thread(
+                base64_block_for_file, tmp_path, get_stateless_inline_max_bytes()
+            )
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     # Move the download into attachment storage and return its path/URL
     try:
@@ -562,7 +822,7 @@ async def get_drive_file_download_url(
                 "\nThe file has been saved to disk and can be accessed directly via the file path."
             )
         else:
-            download_url = get_attachment_url(result.file_id)
+            download_url = await asyncio.to_thread(get_attachment_url, result.file_id)
             result_lines.append(f"\n📎 Download URL: {download_url}")
             result_lines.append("\nThe file will expire after 1 hour.")
 
@@ -570,6 +830,7 @@ async def get_drive_file_download_url(
             result_lines.append(
                 f"\nNote: Google native file exported to {output_mime_type} format."
             )
+        result_lines.extend(base64_lines)
 
         logger.info(
             f"[get_drive_file_download_url] Successfully saved {size_kb:.1f} KB file to {result.path}"
@@ -581,6 +842,7 @@ async def get_drive_file_download_url(
         # raised before the move completed the temp file is still ours to drop.
         tmp_path.unlink(missing_ok=True)
         logger.error(f"[get_drive_file_download_url] Failed to save file: {e}")
+        record_degraded_failure(e)
         return (
             f"Error: Failed to save file for download.\n"
             f"File was downloaded successfully ({size_kb:.1f} KB) but could not be saved.\n\n"
@@ -628,7 +890,7 @@ async def list_drive_items(
         page_token (Optional[str]): Page token from a previous response's nextPageToken to retrieve the next page of results.
         drive_id (Optional[str]): ID of the shared drive. If provided, the listing is scoped to this drive.
         include_items_from_all_drives (bool): Whether items from all accessible shared drives should be included if `drive_id` is not set. Defaults to True.
-        corpora (Optional[str]): Corpus to query ('user', 'drive', 'allDrives'). If `drive_id` is set and `corpora` is None, 'drive' is used. If None and no `drive_id`, API defaults apply.
+        corpora (Optional[str]): Corpus to query ('user', 'drive', 'allDrives'). If `drive_id` is set and `corpora` is None, 'drive' is used. If None and no `drive_id`, 'allDrives' is used when `include_items_from_all_drives` is True.
         file_type (Optional[str]): Restrict results to a specific file type. Accepts a friendly
                                    name ('folder', 'document'/'doc', 'spreadsheet'/'sheet',
                                    'presentation'/'slides', 'form', 'drawing', 'pdf', 'shortcut',
@@ -691,10 +953,12 @@ async def list_drive_items(
 
     results = await asyncio.to_thread(service.files().list(**list_params).execute)
     files = results.get("files", [])
-    if not files:
-        return f"No items found in folder '{folder_id}'."
-
     next_token = results.get("nextPageToken")
+    if not files and not next_token:
+        return flag_incomplete_search(
+            f"No items found in folder '{folder_id}'.", results
+        )
+
     header = (
         f"Found {len(files)} items in folder '{folder_id}' for {user_google_email}:"
     )
@@ -734,8 +998,7 @@ async def list_drive_items(
             )
     if next_token:
         formatted_items_text_parts.append(f"nextPageToken: {next_token}")
-    text_output = "\n".join(formatted_items_text_parts)
-    return text_output
+    return flag_incomplete_search("\n".join(formatted_items_text_parts), results)
 
 
 @server.tool(
@@ -799,10 +1062,14 @@ async def create_drive_file(
     content_mime_type: Optional[str] = None,
     base64_sha256: Optional[str] = None,
     return_upload_url: bool = False,
+    shortcut_target_id: Optional[str] = None,
 ) -> str:
     """
     Creates a new file in Google Drive, supporting creation within shared drives.
     Accepts direct text content, inline base64 bytes, or a fileUrl to fetch content from.
+    Where local file access is disabled it can instead return an upload URL for the
+    caller to PUT file bytes to. With shortcut_target_id it creates a Drive shortcut
+    to an existing file or folder instead.
     This stores the supplied bytes without converting them to Google Docs, Sheets, or
     Slides. Use the matching import_to_google_* tool for Google-native conversion.
 
@@ -812,11 +1079,12 @@ async def create_drive_file(
         content (Optional[str]): If provided, the content to write to the file.
         folder_id (str): The ID of the parent folder. Defaults to 'root'. For shared drives, this must be a folder ID within the shared drive.
         mime_type (Optional[str]): The MIME type of the file. Defaults to 'text/plain'; required with return_upload_url.
-        fileUrl (Optional[str]): If provided, fetches the file content from this URL. Supports file://, http://, and https:// protocols.
+        fileUrl (Optional[str]): If provided, fetches the file content from this URL. Supports http:// and https://; file:// only where local file access is enabled. Where it is disabled, files on the caller's machine go through an upload URL instead (see the upload-URL parameter, if offered).
         base64_content (Optional[str]): Standard base64-encoded file bytes.
         content_mime_type (Optional[str]): MIME type for base64_content uploads.
         base64_sha256 (Optional[str]): Expected SHA-256 of decoded base64_content. Recommended for binary payload integrity checks.
         return_upload_url (bool): Return a Google resumable-upload session URL for a new file of mime_type instead of creating it from inline content; the caller PUTs the bytes there directly (no Authorization header). Preferred for large or binary files. Not combinable with other content sources. Offered only where local file access is disabled.
+        shortcut_target_id (Optional[str]): ID of an existing file or folder. Creates a shortcut named file_name in folder_id that points to it, so the item shows up in a second folder without being copied. Not combinable with content sources; mime_type may be omitted.
 
     Returns:
         str: Confirmation message of the successful file creation with file link,
@@ -825,7 +1093,8 @@ async def create_drive_file(
     logger.info(
         f"[create_drive_file] Invoked. Email: '{user_google_email}', "
         f"file_name_len={len(file_name) if file_name else 0}, Folder ID: {folder_id}, "
-        f"has_fileUrl={bool(fileUrl)}, return_upload_url={return_upload_url}"
+        f"has_fileUrl={bool(fileUrl)}, return_upload_url={return_upload_url}, "
+        f"shortcut_target_id={shortcut_target_id}"
     )
     logger.debug(f"[create_drive_file] File Name: {file_name}")
 
@@ -833,6 +1102,25 @@ async def create_drive_file(
         mime_type = mime_type.strip().lower()
     if content_mime_type is not None:
         content_mime_type = content_mime_type.strip().lower()
+
+    if shortcut_target_id is not None:
+        validate_shortcut_request(
+            shortcut_target_id,
+            mime_type=mime_type,
+            content=content,
+            fileUrl=fileUrl,
+            base64_content=base64_content,
+            content_mime_type=content_mime_type,
+            base64_sha256=base64_sha256,
+            return_upload_url=return_upload_url,
+        )
+        return await _create_drive_shortcut_impl(
+            service,
+            user_google_email,
+            file_name,
+            shortcut_target_id.strip(),
+            folder_id,
+        )
 
     if return_upload_url:
         if local_file_access_enabled():
@@ -877,6 +1165,11 @@ async def create_drive_file(
         )
 
     mime_type = mime_type or "text/plain"
+    if mime_type == SHORTCUT_MIME_TYPE:
+        raise ValueError(
+            "Creating a shortcut requires shortcut_target_id: the ID of the file "
+            "or folder the shortcut points to."
+        )
     has_existing_content_source = content is not None or bool(fileUrl)
     if (
         not has_existing_content_source
@@ -960,6 +1253,14 @@ async def create_drive_file(
         # Check if this is a file:// URL
         parsed_url = urlparse(fileUrl)
         if parsed_url.scheme == "file":
+            if not local_file_access_enabled():
+                raise UserInputError(
+                    "Local file access is disabled on this server: file paths "
+                    "resolve on the server's filesystem, not the caller's. "
+                    "Provide the file by http(s) URL or as inline content "
+                    f"instead. {upload_url_hint('mime_type')}"
+                )
+
             # Handle file:// URL - read from local filesystem
             logger.info(
                 "[create_drive_file] Detected file:// URL, reading from local filesystem"
@@ -980,35 +1281,29 @@ async def create_drive_file(
 
             # Validate path safety and verify file exists
             try:
-                path_obj = validate_file_path(file_path)
-            except (OSError, ValueError) as exc:
-                raise ValueError(
-                    f"Local file could not be accessed ({type(exc).__name__})."
-                ) from None
-            if not path_obj.exists():
-                extra = (
-                    " The server is running via streamable-http, so file:// URLs must point to files inside the container or remote host."
-                    if running_streamable
-                    else ""
-                )
-                raise Exception(f"Local file does not exist.{extra}")
-            if not path_obj.is_file():
+                handle = open_validated_file(file_path)
+            except NotARegularFileError:
                 extra = (
                     " In streamable-http/Docker deployments, mount the file into the container or provide an HTTP(S) URL."
                     if running_streamable
                     else ""
                 )
-                raise Exception(f"Local path is not a file.{extra}")
+                raise Exception(f"Local path is not a file.{extra}") from None
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"Local file could not be accessed ({type(exc).__name__})."
+                ) from None
 
             logger.info("[create_drive_file] Reading local file")
 
             # Read file and upload
-            try:
-                file_data = await asyncio.to_thread(path_obj.read_bytes)
-            except OSError as exc:
-                raise OSError(
-                    f"Failed to read local file ({type(exc).__name__})."
-                ) from None
+            with handle:
+                try:
+                    file_data = await asyncio.to_thread(handle.read)
+                except OSError as exc:
+                    raise OSError(
+                        f"Failed to read local file ({type(exc).__name__})."
+                    ) from None
             total_bytes = len(file_data)
             logger.info(f"[create_drive_file] Read {total_bytes} bytes from local file")
 
@@ -1041,7 +1336,7 @@ async def create_drive_file(
                         await asyncio.to_thread(spool.write, chunk)
 
                     _total, content_type = await _stream_url_with_validation(
-                        fileUrl, _write_spool
+                        fileUrl, _write_spool, upload_type_param="mime_type"
                     )
                     await asyncio.to_thread(spool.seek, 0)
 
@@ -1079,7 +1374,7 @@ async def create_drive_file(
                         await asyncio.to_thread(temp_file.write, chunk)
 
                     total_bytes, content_type = await _stream_url_with_validation(
-                        fileUrl, _write_chunk
+                        fileUrl, _write_chunk, upload_type_param="mime_type"
                     )
 
                     logger.info(
@@ -1186,7 +1481,7 @@ async def import_to_google_doc(
 
     Args:
         user_google_email (str): The user's Google email address. Required.
-        file_name (str): The name for the new Google Doc (extension will be ignored).
+        file_name (str): The name for the new Google Doc; the extension is dropped from the title. Without 'source_format', its extension also sets the format of 'content' or 'base64_content' (e.g. 'Notes.md' so Markdown tables are not imported as plain text).
         content (Optional[str]): Text content for text-based formats. Use only for short snippets or content already in memory.
         file_path (Optional[str]): Local file path or file:// URL for any supported format (MD, TXT, HTML, DOCX, ODT, RTF). Appropriate for larger files than content, but file_path may still load the file into memory or perform non-streaming reads. Avoid very large files that could exceed memory or time limits; use streaming/chunked uploads or an alternative API for huge files.
         file_url (Optional[str]): Remote URL to fetch the file from (http/https).
@@ -1272,7 +1567,7 @@ async def import_to_google_slides(
 
     Args:
         user_google_email (str): The user's Google email address. Required.
-        file_name (str): The name for the new Google Slides presentation (extension will be ignored).
+        file_name (str): The name for the new Google Slides presentation; the extension is dropped from the title. Without 'source_format', its extension also sets the format of 'base64_content' (e.g. 'Deck.pptx').
         file_path (Optional[str]): Local file path or file:// URL for any supported format (PPTX, PPT, ODP). Appropriate for larger files than content, but file_path may still load the file into memory or perform non-streaming reads. Avoid very large files that could exceed memory or time limits; use streaming/chunked uploads or an alternative API for huge files.
         file_url (Optional[str]): Remote URL to fetch the presentation from (http/https).
         source_format (Optional[str]): Source format hint ('pptx', 'ppt', 'odp').
@@ -1353,7 +1648,7 @@ async def import_to_google_sheets(
 
     Args:
         user_google_email (str): The user's Google email address. Required.
-        file_name (str): The name for the new Google Sheets spreadsheet (extension will be ignored).
+        file_name (str): The name for the new Google Sheets spreadsheet; the extension is dropped from the title. Without 'source_format', its extension also sets the format of 'content' or 'base64_content' (e.g. 'Data.csv').
         content (Optional[str]): Text content for text-based formats (CSV, TSV). Use only for short snippets or content already in memory.
         file_path (Optional[str]): Local file path or file:// URL for any supported format (XLSX, XLS, ODS, CSV, TSV). Appropriate for larger files than content, but file_path may still load the file into memory or perform non-streaming reads. Avoid very large files that could exceed memory or time limits; use streaming/chunked uploads or an alternative API for huge files.
         file_url (Optional[str]): Remote URL to fetch the spreadsheet from (http/https).
@@ -1596,7 +1891,7 @@ async def check_drive_file_public_access(
     logger.debug(f"[check_drive_file_public_access] Searching for {file_name}")
 
     # Search for the file
-    escaped_name = file_name.replace("'", "\\'")
+    escaped_name = escape_drive_query_value(file_name)
     query = f"name = '{escaped_name}'"
 
     list_params: Dict[str, Any] = {
@@ -2022,6 +2317,7 @@ async def update_drive_file(
                     if format_map
                     else (target_mime_type or "application/octet-stream")
                 ),
+                upload_type_param="mime_type",
             )
             query_params["media_body"] = media
 
@@ -2572,6 +2868,7 @@ async def copy_drive_file(
     file_id: str,
     new_name: Optional[str] = None,
     parent_folder_id: str = "root",
+    copy_comments: bool = False,
 ) -> str:
     """
     Creates a copy of an existing Google Drive file.
@@ -2584,6 +2881,7 @@ async def copy_drive_file(
         file_id (str): The ID of the file to copy. Required.
         new_name (Optional[str]): New name for the copied file. If not provided, uses "Copy of [original name]".
         parent_folder_id (str): The ID of the folder where the copy should be created. Defaults to 'root' (My Drive).
+        copy_comments (bool): Copy open comments and suggestions (Docs/Sheets/Slides only). Defaults to False.
 
     Returns:
         str: Confirmation message with details of the copied file and its link.
@@ -2606,8 +2904,7 @@ async def copy_drive_file(
     else:
         copy_body["name"] = f"Copy of {original_name}"
 
-    if resolved_folder_id != "root":
-        copy_body["parents"] = [resolved_folder_id]
+    copy_body["parents"] = [resolved_folder_id]
 
     copied_file = await asyncio.to_thread(
         service.files()
@@ -2615,6 +2912,7 @@ async def copy_drive_file(
             fileId=file_id,
             body=copy_body,
             supportsAllDrives=True,
+            copyComments=copy_comments,
             fields="id, name, webViewLink, mimeType, parents",
         )
         .execute
@@ -2739,19 +3037,9 @@ async def set_drive_file_permissions(
     # Handle link sharing via permissions API
     if link_sharing is not None:
         current_permissions = await asyncio.to_thread(
-            service.permissions()
-            .list(
-                fileId=file_id,
-                supportsAllDrives=True,
-                fields="permissions(id, type, role)",
-            )
-            .execute
+            list_all_permissions, service, file_id
         )
-        anyone_perms = [
-            p
-            for p in current_permissions.get("permissions", [])
-            if p.get("type") == "anyone"
-        ]
+        anyone_perms = [p for p in current_permissions if p.get("type") == "anyone"]
 
         if link_sharing == "off":
             if anyone_perms:
