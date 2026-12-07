@@ -61,6 +61,9 @@ sync.
   override-adds-`build:` split used by `ap-imap-mcp`/`outlook-mcp`, so hServer-L1 only
   ever pulls the registry image, never builds from source. `docker-compose.yaml` mounts
   `/app/store_creds` as a named volume for the encrypted-at-rest-on-disk token store.
+- Upstream's `docker-compose.yml` is deleted in this fork: Compose prefers it over
+  `docker-compose.yaml`, so a plain `docker compose` ran upstream's example instead of
+  ours. If an upstream merge reports a modify/delete conflict on it, keep it deleted.
 - `.env.example` — documents every env var this deployment actually uses; see its
   comments for the exact reasoning behind each choice. The short version:
   - `WORKSPACE_MCP_PERMISSIONS=gmail:send drive:readonly calendar:full` — Gmail capped
